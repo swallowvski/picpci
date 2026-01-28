@@ -1,0 +1,125 @@
+import os
+import re
+import base64
+from urllib.parse import urljoin
+
+import requests
+from bs4 import BeautifulSoup
+from openai import OpenAI
+from pydantic import BaseModel, Field
+
+PAGE_URL = "https://www.shouhiseikatu.metro.tokyo.lg.jp/chousa/kakaku/genyu.html"
+
+# 1) ページから「原油価格」のグラフ画像URLを見つける
+def find_genyu_image_url(page_url: str) -> str:
+    r = requests.get(page_url, timeout=30)
+    r.raise_for_status()
+
+    soup = BeautifulSoup(r.text, "html.parser")
+
+    # 画像候補を広めに探索：srcに genyu を含む / 拡張子がjpg/png 等
+    img_tags = soup.find_all("img")
+    candidates = []
+    for img in img_tags:
+        src = img.get("src") or ""
+        alt = img.get("alt") or ""
+        if not src:
+            continue
+
+        # 例: .../img/r711genyu.jpg のようなものを拾う
+        if re.search(r"genyu", src, re.IGNORECASE) or ("原油" in alt and "価格" in alt):
+            if re.search(r"\.(jpg|jpeg|png|webp)(\?.*)?$", src, re.IGNORECASE):
+                candidates.append(src)
+
+    if not candidates:
+        # フォールバック：jpg/png を全部拾って「genyu」を優先
+        for img in img_tags:
+            src = img.get("src") or ""
+            if re.search(r"\.(jpg|jpeg|png|webp)(\?.*)?$", src, re.IGNORECASE):
+                candidates.append(src)
+
+    if not candidates:
+        raise RuntimeError("画像URLが見つかりませんでした（ページ構造が変わった可能性があります）。")
+
+    # genyu を含むものを最優先
+    candidates.sort(key=lambda s: (0 if re.search("genyu", s, re.IGNORECASE) else 1, len(s)))
+    return urljoin(page_url, candidates[0])
+
+# 2) 画像をダウンロードして base64 data URL にする（APIに直渡し用）
+def download_as_data_url(image_url: str) -> str:
+    r = requests.get(image_url, timeout=30)
+    r.raise_for_status()
+
+    content_type = r.headers.get("Content-Type", "").split(";")[0].strip().lower()
+    if content_type not in ("image/jpeg", "image/png", "image/webp"):
+        # サーバがContent-Typeを正しく返さない場合に備え、拡張子で推定
+        if image_url.lower().endswith((".jpg", ".jpeg")):
+            content_type = "image/jpeg"
+        elif image_url.lower().endswith(".png"):
+            content_type = "image/png"
+        elif image_url.lower().endswith(".webp"):
+            content_type = "image/webp"
+        else:
+            content_type = "image/jpeg"  # 最後の手段
+
+    b64 = base64.b64encode(r.content).decode("utf-8")
+    return f"data:{content_type};base64,{b64}"
+
+# 3) Structured Outputs 用スキーマ
+class OilRow(BaseModel):
+    year_month: str = Field(..., description="YYYY-MM 形式（例: 2025-11）")
+    price_yen_per_kl: int = Field(..., description="原油の輸入価格（平均、円/キロリットル）")
+
+class OilTable(BaseModel):
+    source_page: str
+    image_url: str
+    unit: str
+    rows: list[OilRow]
+
+def main():
+    api_key = os.environ.get("OPENAI_API_KEY")
+    if not api_key:
+        raise RuntimeError("環境変数 OPENAI_API_KEY を設定してください。")
+
+    img_url = find_genyu_image_url(PAGE_URL)
+    data_url = download_as_data_url(img_url)
+
+    client = OpenAI(api_key=api_key)
+
+    prompt = """この画像は「原油価格の推移」のグラフです。
+グラフ内に表示されている各月の数値ラベル（円/キロリットル）を正確に読み取り、
+YYYY-MM と 価格（整数）にして全て列挙してください。
+
+注意:
+- 画像内に存在する月は漏れなく
+- もし数値が読めない箇所があれば、その行は作らず、代わりに最後に reasons で説明してください（ただし可能な限り読み取る）
+"""
+
+    # responses.parse は、Pydanticスキーマに合わせて output_parsed を返します
+    # （Structured Outputsのガイドに沿った使い方）
+    resp = client.responses.parse(
+        model="gpt-4o-mini",
+        input=[{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": prompt},
+                {"type": "input_image", "image_url": data_url},
+            ],
+        }],
+        text_format=OilTable,
+        # 任意：保存したくない場合
+        store=False,
+    )
+
+    table: OilTable = resp.output_parsed
+
+    # JSON出力
+    print(table.model_dump_json(indent=2, ensure_ascii=False))
+
+    # Markdown表も併せて出力
+    print("\n\n| 年月 | 価格（円/kl） |\n|---|---:|")
+    for row in table.rows:
+        print(f"| {row.year_month} | {row.price_yen_per_kl:,} |")
+
+if __name__ == "__main__":
+    main()
